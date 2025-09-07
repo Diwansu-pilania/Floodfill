@@ -1,0 +1,372 @@
+//
+// Micromouse Maze Solving Robot using Flood Fill Algorithm
+//
+
+#include <Wire.h>
+#include <Adafruit_VL6180X.h>
+
+// --- Pin Definitions ---
+// Motor A (Left)
+const int enA = 9;
+const int in1 = 3;
+const int in2 = 4;
+// Motor B (Right)
+const int enB = 10;
+const int in3 = 6;
+const int in4 = 7;
+
+// IR Sensors (digital) - LOW means a wall is detected
+const int irLeftPin  = 2;
+const int irRightPin = 8;
+
+// --- Sensor & Maze Configuration ---
+Adafruit_VL6180X vl = Adafruit_VL6180X();
+#define WALL_THRESHOLD_MM 70   // CRITICAL: Tune this for your maze walls
+#define MAZE_WIDTH 16
+#define MAZE_HEIGHT 16
+
+// --- Motor Control Settings ---
+int baseMotorSpeed = 100;
+int turnMotorSpeed = 150;
+int forwardDelay = 500; // Milliseconds to move one cell forward
+int turnDelay    = 230; // Milliseconds to execute a 90° turn
+
+// --- Maze and Robot State Variables ---
+enum State { EXPLORING, FAST_RUN, FINISHED };
+State currentState = EXPLORING;
+
+enum Direction {NORTH, EAST, SOUTH, WEST};
+Direction robotDir = NORTH;
+
+int robotX = 0;
+int robotY = 15; // Start at the bottom-left corner
+
+// Maze representation
+uint8_t walls[MAZE_WIDTH][MAZE_HEIGHT];
+
+// Flood Fill distance values
+uint8_t flood[MAZE_WIDTH][MAZE_HEIGHT];
+uint8_t cellQueue[MAZE_WIDTH * MAZE_HEIGHT];
+
+
+//================================================================
+//                         SETUP FUNCTION
+//================================================================
+void setup() {
+  Serial.begin(9600);
+  Wire.begin();
+
+  if (!vl.begin()) {
+    Serial.println(F("Failed to find VL6180X sensor. Check wiring."));
+    while (1);
+  }
+  Serial.println(F("VL6180X sensor initialized"));
+
+  // Initialize Motor Pins
+  pinMode(enA, OUTPUT);
+  pinMode(in1, OUTPUT);
+  pinMode(in2, OUTPUT);
+  pinMode(enB, OUTPUT);
+  pinMode(in3, OUTPUT);
+  pinMode(in4, OUTPUT);
+
+  // Initialize IR Sensor Pins
+  pinMode(irLeftPin, INPUT_PULLUP);
+  pinMode(irRightPin, INPUT_PULLUP);
+  
+  delay(1000); 
+  
+  initializeMaze();
+  runFloodFill(7, 7); // Initial flood fill from the center
+  printFloodValues();
+}
+
+
+//================================================================
+//                          MAIN LOOP
+//================================================================
+void loop() {
+  switch (currentState) {
+    case EXPLORING:
+      exploreMaze();
+      break;
+    case FAST_RUN:
+      runShortestPath();
+      break;
+    case FINISHED:
+      break;
+  }
+}
+
+//================================================================
+//                  STATE MACHINE LOGIC
+//================================================================
+void exploreMaze() {
+  if ((robotX == 7 || robotX == 8) && (robotY == 7 || robotY == 8)) {
+    Serial.println(F("Goal Reached! Maze explored."));
+    stopMotors();
+    currentState = FAST_RUN; 
+    return;
+  }
+  
+  bool wallFront = isWallFront();
+  bool wallLeft  = isWallLeft();
+  bool wallRight = isWallRight();
+  
+  updateWalls(wallFront, wallLeft, wallRight);
+  runFloodFill(7, 7);
+  decideNextMove();
+}
+
+void runShortestPath() {
+  Serial.println(F("Calculating final shortest path..."));
+  runFloodFill(7, 7); 
+  printFloodValues();
+  delay(2000);
+  Serial.println(F("Starting FAST RUN!"));
+
+  while (!((robotX == 7 || robotX == 8) && (robotY == 7 || robotY == 8))) {
+    decideNextMove();
+  }
+
+  Serial.println(F("Shortest Path Complete!"));
+  stopMotors();
+  currentState = FINISHED;
+}
+
+
+//================================================================
+//                   MOTOR CONTROL FUNCTIONS
+//================================================================
+void setMotors(int leftSpeed, int rightSpeed) {
+  leftSpeed = constrain(leftSpeed, -255, 255);
+  rightSpeed = constrain(rightSpeed, -255, 255);
+
+  digitalWrite(in1, leftSpeed > 0 ? HIGH : LOW);
+  digitalWrite(in2, leftSpeed > 0 ? LOW : HIGH);
+  analogWrite(enA, abs(leftSpeed));
+
+  digitalWrite(in3, rightSpeed > 0 ? LOW : HIGH);
+  digitalWrite(in4, rightSpeed > 0 ? HIGH : LOW);
+  analogWrite(enB, abs(rightSpeed));
+}
+
+void moveForward() {
+  setMotors(baseMotorSpeed, baseMotorSpeed);
+  delay(forwardDelay);
+  stopMotors();
+}
+
+void turnLeft() {
+  setMotors(-turnMotorSpeed, turnMotorSpeed);
+  delay(turnDelay);
+  stopMotors();
+}
+
+void turnRight() {
+  setMotors(turnMotorSpeed, -turnMotorSpeed);
+  delay(turnDelay);
+  stopMotors();
+}
+
+void turnAround() {
+  setMotors(-turnMotorSpeed, turnMotorSpeed);
+  delay(turnDelay * 2); 
+  stopMotors();
+}
+
+void stopMotors() {
+  setMotors(0, 0);
+  delay(200);
+}
+
+
+//================================================================
+//                    SENSOR READING FUNCTIONS
+//================================================================
+bool isWallFront() {
+  return (vl.readRange() < WALL_THRESHOLD_MM);
+}
+
+bool isWallLeft() {
+  return (digitalRead(irLeftPin) == LOW);
+}
+
+bool isWallRight() {
+  return (digitalRead(irRightPin) == LOW);
+}
+
+
+//================================================================
+//                    MAZE & FLOODFILL LOGIC
+//================================================================
+void initializeMaze() {
+  for (int y = 0; y < MAZE_HEIGHT; y++) {
+    for (int x = 0; x < MAZE_WIDTH; x++) {
+      walls[x][y] = 0;
+      if (y == 0) walls[x][y] |= (1 << NORTH);
+      if (x == MAZE_WIDTH - 1) walls[x][y] |= (1 << EAST);
+      if (y == MAZE_HEIGHT - 1) walls[x][y] |= (1 << SOUTH);
+      if (x == 0) walls[x][y] |= (1 << WEST);
+    }
+  }
+}
+
+void updateWalls(bool front, bool left, bool right) {
+  uint8_t currentWalls = walls[robotX][robotY];
+  switch (robotDir) {
+    case NORTH:
+      if (front) currentWalls |= (1 << NORTH); 
+      if (left) currentWalls |= (1 << WEST); 
+      if (right) currentWalls |= (1 << EAST); 
+      break;
+    case EAST:
+      if (front) currentWalls |= (1 << EAST); 
+      if (left) currentWalls |= (1 << NORTH); 
+      if (right) currentWalls |= (1 << SOUTH); 
+      break;
+    case SOUTH:
+      if (front) currentWalls |= (1 << SOUTH); 
+      if (left) currentWalls |= (1 << EAST); 
+      if (right) currentWalls |= (1 << WEST); 
+      break;
+    case WEST:
+      if (front) currentWalls |= (1 << WEST); 
+      if (left) currentWalls |= (1 << SOUTH); 
+      if (right) currentWalls |= (1 << NORTH); 
+      break;
+  }
+  walls[robotX][robotY] = currentWalls;
+  if ((currentWalls & (1 << NORTH)) && robotY > 0)             walls[robotX][robotY-1]   |= (1 << SOUTH);
+  if ((currentWalls & (1 << EAST))  && robotX < MAZE_WIDTH-1)  walls[robotX+1][robotY]   |= (1 << WEST);
+  if ((currentWalls & (1 << SOUTH)) && robotY < MAZE_HEIGHT-1) walls[robotX][robotY+1]   |= (1 << NORTH);
+  if ((currentWalls & (1 << WEST))  && robotX > 0)             walls[robotX-1][robotY]   |= (1 << EAST);
+}
+
+void runFloodFill(int goalX, int goalY) {
+  int head = 0, tail = 0;
+  for (int y = 0; y < MAZE_HEIGHT; y++) {
+    for (int x = 0; x < MAZE_WIDTH; x++) flood[x][y] = 255;
+  }
+  
+  if (goalX == 7 && goalY == 7){
+    flood[7][7] = 0; cellQueue[tail++] = (7 << 4) | 7;
+    flood[7][8] = 0; cellQueue[tail++] = (8 << 4) | 7;
+    flood[8][7] = 0; cellQueue[tail++] = (7 << 4) | 8;
+    flood[8][8] = 0; cellQueue[tail++] = (8 << 4) | 8;
+  } else {
+    flood[goalX][goalY] = 0;
+    cellQueue[tail++] = (goalY << 4) | goalX;
+  }
+
+  while (head != tail) {
+    uint8_t packedCell = cellQueue[head++];
+    int x = packedCell & 0x0F;
+    int y = (packedCell >> 4) & 0x0F;
+    uint8_t currentDist = flood[x][y];
+    if (y > 0 && !(walls[x][y] & (1 << NORTH)) && flood[x][y - 1] == 255) {
+      flood[x][y - 1] = currentDist + 1; cellQueue[tail++] = ((y - 1) << 4) | x;
+    }
+    if (x < MAZE_WIDTH - 1 && !(walls[x][y] & (1 << EAST)) && flood[x + 1][y] == 255) {
+      flood[x + 1][y] = currentDist + 1; cellQueue[tail++] = (y << 4) | (x + 1);
+    }
+    if (y < MAZE_HEIGHT - 1 && !(walls[x][y] & (1 << SOUTH)) && flood[x][y + 1] == 255) {
+      flood[x][y + 1] = currentDist + 1; cellQueue[tail++] = ((y + 1) << 4) | x;
+    }
+    if (x > 0 && !(walls[x][y] & (1 << WEST)) && flood[x - 1][y] == 255) {
+      flood[x - 1][y] = currentDist + 1; cellQueue[tail++] = (y << 4) | (x - 1);
+    }
+  }
+}
+
+void decideNextMove() {
+  uint8_t currentDist = flood[robotX][robotY];
+  uint8_t frontDist = 255, leftDist = 255, rightDist = 255;
+
+  switch(robotDir) {
+    case NORTH:
+      if (!(walls[robotX][robotY] & (1<<NORTH))) frontDist = flood[robotX][robotY-1];
+      if (!(walls[robotX][robotY] & (1<<WEST)))  leftDist  = flood[robotX-1][robotY];
+      if (!(walls[robotX][robotY] & (1<<EAST)))  rightDist = flood[robotX+1][robotY];
+      break;
+    case EAST:
+      if (!(walls[robotX][robotY] & (1<<EAST)))  frontDist = flood[robotX+1][robotY];
+      if (!(walls[robotX][robotY] & (1<<NORTH))) leftDist  = flood[robotX][robotY-1];
+      if (!(walls[robotX][robotY] & (1<<SOUTH))) rightDist = flood[robotX][robotY+1];
+      break;
+    case SOUTH:
+      if (!(walls[robotX][robotY] & (1<<SOUTH))) frontDist = flood[robotX][robotY+1];
+      if (!(walls[robotX][robotY] & (1<<EAST)))  leftDist  = flood[robotX+1][robotY];
+      if (!(walls[robotX][robotY] & (1<<WEST)))  rightDist = flood[robotX-1][robotY];
+      break;
+    case WEST:
+      if (!(walls[robotX][robotY] & (1<<WEST)))  frontDist = flood[robotX-1][robotY];
+      if (!(walls[robotX][robotY] & (1<<SOUTH))) leftDist  = flood[robotX][robotY+1];
+      if (!(walls[robotX][robotY] & (1<<NORTH))) rightDist = flood[robotX][robotY-1];
+      break;
+  }
+  
+  if (frontDist < currentDist) {
+    updatePosition(); moveForward();
+  } else if (leftDist < rightDist && leftDist < currentDist) {
+    robotDir = (Direction)((robotDir + 3) % 4); turnLeft(); updatePosition(); moveForward();
+  } else if (rightDist < currentDist) {
+    robotDir = (Direction)((robotDir + 1) % 4); turnRight(); updatePosition(); moveForward();
+  } else {
+    robotDir = (Direction)((robotDir + 2) % 4); turnAround(); updatePosition(); moveForward();
+  }
+
+  // Debug output after every move
+  printFloodValues();
+  delay(200);
+}
+
+void updatePosition() {
+  switch (robotDir) {
+    case NORTH: robotY--; break;
+    case EAST:  robotX++; break;
+    case SOUTH: robotY++; break;
+    case WEST:  robotX--; break;
+  }
+}
+
+
+//================================================================
+//                      DEBUGGING FUNCTION
+//================================================================
+void printFloodValues() {
+  Serial.println(F("--- Flood Fill Distances ---"));
+  Serial.print("Robot at (");
+  Serial.print(robotX);
+  Serial.print(",");
+  Serial.print(robotY);
+  Serial.print(") facing ");
+  switch(robotDir) {
+    case NORTH: Serial.println("NORTH"); break;
+    case EAST:  Serial.println("EAST");  break;
+    case SOUTH: Serial.println("SOUTH"); break;
+    case WEST:  Serial.println("WEST");  break;
+  }
+
+  for (int y = 0; y < MAZE_HEIGHT; y++) {
+    for (int x = 0; x < MAZE_WIDTH; x++) {
+      if (x == robotX && y == robotY) {
+          Serial.print(">");
+          if (flood[x][y] < 100) Serial.print(" ");
+          if (flood[x][y] < 10)  Serial.print(" ");
+          Serial.print(flood[x][y]);
+          Serial.print("< ");
+      } else {
+          if (flood[x][y] == 255) Serial.print("###  ");
+          else {
+              if (flood[x][y] < 100) Serial.print(" ");
+              if (flood[x][y] < 10)  Serial.print(" ");
+              Serial.print(flood[x][y]);
+              Serial.print("  ");
+          }
+      }
+    }
+    Serial.println();
+  }
+  Serial.println();
+}
